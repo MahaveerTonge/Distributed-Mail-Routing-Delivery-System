@@ -1,0 +1,40 @@
+services:
+  localstack:
+    image: localstack/localstack:3.8
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=sqs,dynamodb
+      - DEFAULT_REGION=us-east-1
+    volumes:
+      - ./infra/localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh
+    healthcheck:
+      test: ["CMD", "awslocal", "sqs", "get-queue-url", "--queue-name", "mail-main-queue"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1025:1025" # SMTP server
+      - "8025:8025" # Web inbox UI -> http://localhost:8025
+
+  edge-ingestion:
+    build:
+      context: .
+      dockerfile: services/edge-ingestion/Dockerfile
+    ports:
+      - "8080:8080"
+    depends_on:
+      localstack:
+        condition: service_healthy
+    environment:
+      - AWS_REGION=us-east-1
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - DYNAMODB_TABLE=mail-messages
+      - SQS_QUEUE_URL=http://localstack:4566/000000000000/mail-main-queue
+
+  # --- Sushant - delivery-worker & mock-smtp ---
+
+  # --- Satwik - ai-classifier & prometheus ---
