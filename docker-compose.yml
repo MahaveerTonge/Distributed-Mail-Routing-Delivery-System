@@ -36,5 +36,37 @@ services:
       - SQS_QUEUE_URL=http://localstack:4566/000000000000/mail-main-queue
 
   # --- Sushant - delivery-worker & mock-smtp ---
+  mock-smtp:
+    build:
+      context: .
+      dockerfile: services/mock-smtp/Dockerfile
+    ports:
+      - "8082:8082"
+    environment:
+      - DELAY_MS=50
+
+  delivery-worker:
+    build:
+      context: .
+      dockerfile: services/delivery-worker/Dockerfile
+    ports:
+      - "9091:9091"
+    depends_on:
+      localstack:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      - AWS_REGION=us-east-1
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - DYNAMODB_TABLE=mail-messages
+      - SQS_QUEUE_URL=http://localstack:4566/000000000000/mail-main-queue
+      - SQS_DLQ_URL=http://localstack:4566/000000000000/mail-dlq
+      - DELIVERY_MODE=smtp
+      - SMTP_ADDR=mailpit:1025
+      - MOCK_SMTP_URL=http://mock-smtp:8082
+      - AI_CLASSIFIER_URL=http://ai-classifier:8000
+      - WORKER_CONCURRENCY=4
+
 
   # --- Satwik - ai-classifier & prometheus ---
