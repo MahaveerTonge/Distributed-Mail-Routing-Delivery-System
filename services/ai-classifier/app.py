@@ -1,55 +1,69 @@
-import os
-import time
-from fastapi import FastAPI
+"""
+FastAPI wrapper around classifier.py.
+
+Endpoints:
+  POST /classify  -> score one email (same fields as the base version, plus extras)
+  GET  /health    -> liveness check
+  GET  /metrics   -> Prometheus metrics
+"""
+from typing import Optional
+
+from fastapi import FastAPI, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
+
+import classifier
 
 app = FastAPI(title="AI Mail Classifier")
 
-# Lightweight Tier-1 pre-filter trained at startup (~20ms)
-TRAIN_TEXTS = [
-    "Win a free prize click now urgent verify your bank account",
-    "Limited time offer claim cash reward immediately click link",
-    "Congratulations you won lottery send wire transfer now",
-    "Your order confirmation receipt is attached thank you",
-    "Team standup meeting notes from Thursday attached",
-    "Password reset requested for your developer account",
-] * 20
-TRAIN_LABELS = [1, 1, 1, 0, 0, 0] * 20
-
-vectorizer = TfidfVectorizer()
-X = vectorizer.fit_transform(TRAIN_TEXTS)
-model = LogisticRegression().fit(X, TRAIN_LABELS)
-
-ARTIFICIAL_DELAY_MS = int(os.getenv("ARTIFICIAL_DELAY_MS", "0"))
+REQUESTS = Counter(
+    "classifier_requests_total",
+    "Emails classified",
+    ["tier", "label", "priority"],
+)
+LATENCY = Histogram(
+    "classifier_inference_seconds",
+    "Time to classify one email",
+    ["tier"],
+    buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1.0),
+)
+UNCLEAR = Counter(
+    "classifier_unclear_total",
+    "Emails in the unclear band (sent to Tier 2 when it exists)",
+)
 
 
 class ClassifyRequest(BaseModel):
     subject: str
     body: str
+    message_id: Optional[str] = None  # passed through for tracing
+    trace_id: Optional[str] = None
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "ai-classifier"}
+    return {"status": "ok", "service": "ai-classifier",
+            "model_version": classifier.MODEL_VERSION}
+
+
+@app.get("/metrics")
+def metrics():
+    # Plain route (not app.mount) so /metrics answers directly
+    # instead of redirecting to /metrics/.
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/classify")
 def classify(req: ClassifyRequest):
-    t0 = time.perf_counter()
-    if ARTIFICIAL_DELAY_MS > 0:
-        time.sleep(ARTIFICIAL_DELAY_MS / 1000.0)
+    result = classifier.classify(req.subject, req.body)
 
-    text = f"{req.subject} {req.body}"
-    prob_spam = float(model.predict_proba(vectorizer.transform([text]))[0][1])
-    is_spam = prob_spam >= 0.5
-    priority = "low" if is_spam else "normal"
-    latency_ms = round((time.perf_counter() - t0) * 1000, 3)
+    tier = str(result["tier_used"])
+    REQUESTS.labels(tier=tier,
+                    label="spam" if result["is_spam"] else "ham",
+                    priority=result["priority"]).inc()
+    LATENCY.labels(tier=tier).observe(result["latency_ms"] / 1000.0)
+    if result["unclear"]:
+        UNCLEAR.inc()
 
-    return {
-        "spam_score": round(prob_spam, 4),
-        "is_spam": is_spam,
-        "priority": priority,
-        "latency_ms": latency_ms,
-    }
+    result["message_id"] = req.message_id
+    return result

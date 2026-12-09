@@ -1,3 +1,8 @@
 fastapi==0.115.0
 uvicorn==0.32.0
 scikit-learn==1.5.2
+joblib
+prometheus-client==0.21.0
+onnxruntime==1.20.1
+tokenizers
+numpy
