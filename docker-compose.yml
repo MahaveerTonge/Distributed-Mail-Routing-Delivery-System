@@ -70,3 +70,18 @@ services:
 
 
   # --- Satwik - ai-classifier & prometheus ---
+  ai-classifier:
+    build:
+      context: .
+      dockerfile: services/ai-classifier/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - ARTIFICIAL_DELAY_MS=0
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml

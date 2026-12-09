@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: "edge-ingestion"
+    static_configs:
+      - targets: ["edge-ingestion:8080"]
+
+  - job_name: "delivery-worker"
+    static_configs:
+      - targets: ["delivery-worker:9091"]
