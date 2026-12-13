@@ -1,0 +1,24 @@
+.DS_Store
+**/.DS_Store
+
+# Terraform state & provider binaries
+.terraform/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+*.tfvars
+
+# Python & Loadtest artifacts
+venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+loadtest/results/
+
+# Secrets & local binaries
+.env
+*.pem
+edge-ingestion
+delivery-worker
+mock-smtp

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"time"
+	"bytes"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -54,10 +55,17 @@ var (
 			Buckets: prometheus.DefBuckets,
 		},
 	)
+	syncReqDuration = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "edge_sync_duration_seconds",
+			Help:    "Synchronous direct-delivery request latency in seconds",
+			Buckets: prometheus.DefBuckets,
+		},
+	)
 )
 
 func init() {
-	prometheus.MustRegister(reqTotal, reqDuration)
+	prometheus.MustRegister(reqTotal, reqDuration, syncReqDuration)
 }
 
 func getenv(key, fallback string) string {
@@ -106,7 +114,14 @@ func main() {
 	tableName := getenv("DYNAMODB_TABLE", "mail-messages")
 	queueURL := getenv("SQS_QUEUE_URL", "http://localstack:4566/000000000000/mail-main-queue")
 	port := getenv("PORT", "8080")
-
+	mockSinkURL := getenv("MOCK_SMTP_URL", "http://mock-smtp:8082")
+	syncClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        200,
+			MaxIdleConnsPerHost: 200,
+		},
+	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -202,6 +217,97 @@ func main() {
 			"message_id": msgID,
 			"trace_id":   traceID,
 			"status":     "ACCEPTED",
+		})
+	})
+	
+	// POST /v1/messages/sync — Synchronous direct delivery (Experiment 2 baseline)
+	r.POST("/v1/messages/sync", func(c *gin.Context) {
+		start := time.Now()
+		var req MailRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			reqTotal.WithLabelValues("sync_400").Inc()
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+
+		msgID := c.GetHeader("Idempotency-Key")
+		if msgID == "" {
+			msgID = uuid.NewString()
+		}
+		traceID := c.GetHeader("X-Trace-Id")
+		if traceID == "" {
+			traceID = uuid.NewString()
+		}
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+
+		// 1. Persist initial ACCEPTED state in DynamoDB
+		_, err := ddb.PutItem(c.Request.Context(), &dynamodb.PutItemInput{
+			TableName: aws.String(tableName),
+			Item: map[string]types.AttributeValue{
+				"message_id": &types.AttributeValueMemberS{Value: msgID},
+				"trace_id":   &types.AttributeValueMemberS{Value: traceID},
+				"status":     &types.AttributeValueMemberS{Value: "ACCEPTED"},
+				"version":    &types.AttributeValueMemberN{Value: "1"},
+				"attempts":   &types.AttributeValueMemberN{Value: "0"},
+				"spam_score": &types.AttributeValueMemberS{Value: "sync_bypassed"},
+				"updated_at": &types.AttributeValueMemberS{Value: now},
+			},
+			ConditionExpression: aws.String("attribute_not_exists(message_id)"),
+		})
+		if err != nil {
+			var condErr *types.ConditionalCheckFailedException
+			if errors.As(err, &condErr) {
+				reqTotal.WithLabelValues("sync_200_duplicate").Inc()
+				c.JSON(http.StatusOK, gin.H{"message_id": msgID, "status": "ALREADY_ACCEPTED", "duplicate": true})
+				return
+			}
+			reqTotal.WithLabelValues("sync_500").Inc()
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist state"})
+			return
+		}
+
+		// 2. Synchronously call downstream mock-smtp (blocks caller until delivery completes)
+		deliverBody, _ := json.Marshal(map[string]string{
+			"message_id": msgID,
+			"to":         req.To,
+		})
+		resp, err := syncClient.Post(mockSinkURL+"/deliver", "application/json", bytes.NewReader(deliverBody))
+		if err != nil || resp.StatusCode >= 300 {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			reqTotal.WithLabelValues("sync_502").Inc()
+			syncReqDuration.Observe(time.Since(start).Seconds())
+			c.JSON(http.StatusBadGateway, gin.H{"message_id": msgID, "error": "downstream delivery failed"})
+			return
+		}
+		resp.Body.Close()
+
+		// 3. Mark DELIVERED in DynamoDB
+		ddb.UpdateItem(context.Background(), &dynamodb.UpdateItemInput{
+			TableName: aws.String(tableName),
+			Key: map[string]types.AttributeValue{
+				"message_id": &types.AttributeValueMemberS{Value: msgID},
+			},
+			UpdateExpression: aws.String("SET #s = :st, #v = :two, attempts = :one, updated_at = :ts"),
+			ExpressionAttributeNames: map[string]string{
+				"#s": "status",
+				"#v": "version",
+			},
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":st":  &types.AttributeValueMemberS{Value: "DELIVERED"},
+				":two": &types.AttributeValueMemberN{Value: "2"},
+				":one": &types.AttributeValueMemberN{Value: "1"},
+				":ts":  &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339Nano)},
+			},
+		})
+
+		reqTotal.WithLabelValues("sync_200").Inc()
+		syncReqDuration.Observe(time.Since(start).Seconds())
+		c.JSON(http.StatusOK, gin.H{
+			"message_id": msgID,
+			"trace_id":   traceID,
+			"status":     "DELIVERED",
 		})
 	})
 
