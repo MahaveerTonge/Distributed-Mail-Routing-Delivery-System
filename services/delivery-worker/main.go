@@ -101,10 +101,16 @@ var (
 		},
 		[]string{"reason"},
 	)
+	destBreakerOpened = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "worker_destination_breaker_opened_total",
+			Help: "Times a per-domain circuit breaker opened after consecutive delivery failures",
+		},
+	)
 )
 
 func init() {
-	prometheus.MustRegister(deliveredTotal, deliveryDuration, aiDuration, aiFallbackTotal)
+	prometheus.MustRegister(deliveredTotal, deliveryDuration, aiDuration, aiFallbackTotal, destBreakerOpened)
 }
 
 func getenv(key, fallback string) string {
@@ -288,12 +294,139 @@ func main() {
 			}
 		}
 	}()
-	var wg sync.WaitGroup
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			log.Printf("worker-%d started (mode=%s)", workerID, deliveryMode)
+	// Destination isolation (per-domain bulkhead + circuit breaker), see isolation.go.
+	isolation := getenv("DEST_ISOLATION", "on") != "off"
+	maxInflight, err := strconv.Atoi(getenv("DEST_MAX_INFLIGHT", "0"))
+	if err != nil || maxInflight < 1 {
+		maxInflight = concurrency / 2
+	}
+	destFailures, _ := strconv.Atoi(getenv("DEST_BREAKER_FAILURES", "5"))
+	destCooldownSec, _ := strconv.Atoi(getenv("DEST_BREAKER_COOLDOWN_SEC", "15"))
+	maxDeferrals, _ := strconv.Atoi(getenv("DEST_MAX_DEFERRALS", "60"))
+	destCooldown := time.Duration(destCooldownSec) * time.Second
+	busyDelay := 2 * time.Second
+	guard := NewDestinationGuard(maxInflight, destFailures, destCooldown)
+	log.Printf("destination isolation=%v max_inflight_per_domain=%d breaker_failures=%d cooldown=%s",
+		isolation, maxInflight, destFailures, destCooldown)
+
+	// park puts a message back on the queue with a delay without using up one of
+	// its delivery attempts: SQS counts receives toward the DLQ limit (3), so a
+	// fresh copy is sent with a deferral counter and the original is deleted.
+	park := func(m sqstypes.Message, deferrals int, delay int32) {
+		_, err := sqsClient.SendMessage(ctx, &sqs.SendMessageInput{
+			QueueUrl:     aws.String(queueURL),
+			MessageBody:  m.Body,
+			DelaySeconds: delay,
+			MessageAttributes: map[string]sqstypes.MessageAttributeValue{
+				"deferrals": {
+					DataType:    aws.String("Number"),
+					StringValue: aws.String(strconv.Itoa(deferrals)),
+				},
+			},
+		})
+		if err != nil {
+			// Could not re-send: fall back to hiding the original for the delay.
+			sqsClient.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
+				QueueUrl:          aws.String(queueURL),
+				ReceiptHandle:     m.ReceiptHandle,
+				VisibilityTimeout: delay,
+			})
+			return
+		}
+		sqsClient.DeleteMessage(ctx, &sqs.DeleteMessageInput{
+			QueueUrl:      aws.String(queueURL),
+			ReceiptHandle: m.ReceiptHandle,
+		})
+	}
+
+	handle := func(workerID int, m sqstypes.Message) {
+		var qm QueueMessage
+		if err := json.Unmarshal([]byte(*m.Body), &qm); err != nil {
+			log.Printf("malformed SQS message: %v", err)
+			return
+		}
+		// 1. Idempotency check in DynamoDB before delivering
+		itemOut, err := ddb.GetItem(ctx, &dynamodb.GetItemInput{
+			TableName: aws.String(tableName),
+			Key: map[string]types.AttributeValue{
+				"message_id": &types.AttributeValueMemberS{Value: qm.MessageID},
+			},
+		})
+		if err == nil && itemOut.Item != nil {
+			if st, ok := itemOut.Item["status"].(*types.AttributeValueMemberS); ok && st.Value == "DELIVERED" {
+				deliveredTotal.WithLabelValues("skipped_duplicate").Inc()
+				sqsClient.DeleteMessage(ctx, &sqs.DeleteMessageInput{
+					QueueUrl:      aws.String(queueURL),
+					ReceiptHandle: m.ReceiptHandle,
+				})
+				return
+			}
+		}
+		// 2. Destination isolation: park the message if its domain is busy or failing
+		dest := destinationOf(qm.To)
+		acquired := false
+		if isolation {
+			deferrals := 0
+			if a, ok := m.MessageAttributes["deferrals"]; ok && a.StringValue != nil {
+				deferrals, _ = strconv.Atoi(*a.StringValue)
+			}
+			decision := guard.Acquire(dest)
+			if decision == GuardAllow {
+				acquired = true
+			} else if deferrals < maxDeferrals {
+				deliveredTotal.WithLabelValues("deferred_" + decision.String()).Inc()
+				park(m, deferrals+1, deferDelaySeconds(decision, destCooldown, busyDelay))
+				return
+			}
+			// Deferred too many times: attempt delivery anyway, so the normal
+			// retry and DLQ rules still decide the message's fate.
+		}
+		// 3. Optional AI spam/priority scoring behind 200ms circuit breaker
+		spamScore, priority := classifyMessage(ctx, aiClient, aiURL, cb, qm)
+		// 4. Deliver downstream
+		dStart := time.Now()
+		var deliverErr error
+		if deliveryMode == "http" {
+			deliverErr = deliverHTTP(sinkClient, mockSinkURL, qm, spamScore, priority)
+		} else {
+			deliverErr = deliverSMTP(smtpAddr, qm, spamScore, priority)
+		}
+		deliveryDuration.Observe(time.Since(dStart).Seconds())
+		if acquired && guard.Release(dest, deliverErr == nil) {
+			destBreakerOpened.Inc()
+			log.Printf("circuit breaker OPEN for domain %s for %s", dest, destCooldown)
+		}
+		if deliverErr != nil {
+			log.Printf("worker-%d delivery failed for %s: %v", workerID, qm.MessageID, deliverErr)
+			updateState(qm.MessageID, "RETRYING", spamScore)
+			deliveredTotal.WithLabelValues("retrying").Inc()
+			rc, _ := strconv.Atoi(m.Attributes["ApproximateReceiveCount"])
+			backoff := int32(math.Min(30, math.Pow(2, float64(rc))))
+			sqsClient.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
+				QueueUrl:          aws.String(queueURL),
+				ReceiptHandle:     m.ReceiptHandle,
+				VisibilityTimeout: backoff,
+			})
+			return
+		}
+		// 5. Success: update DynamoDB state & acknowledge SQS
+		updateState(qm.MessageID, "DELIVERED", spamScore)
+		deliveredTotal.WithLabelValues("delivered").Inc()
+		sqsClient.DeleteMessage(ctx, &sqs.DeleteMessageInput{
+			QueueUrl:      aws.String(queueURL),
+			ReceiptHandle: m.ReceiptHandle,
+		})
+	}
+
+	// Receivers pull batches from SQS and hand single messages to the delivery
+	// goroutines, so one slow delivery never holds up the rest of its batch.
+	jobs := make(chan sqstypes.Message)
+	receivers := concurrency / 4
+	if receivers < 1 {
+		receivers = 1
+	}
+	for r := 0; r < receivers; r++ {
+		go func(receiverID int) {
 			for ctx.Err() == nil {
 				out, err := sqsClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 					QueueUrl:            aws.String(queueURL),
@@ -302,66 +435,38 @@ func main() {
 					MessageSystemAttributeNames: []sqstypes.MessageSystemAttributeName{
 						sqstypes.MessageSystemAttributeNameApproximateReceiveCount,
 					},
+					MessageAttributeNames: []string{"All"},
 				})
 				if err != nil {
-					log.Printf("worker-%d SQS receive error: %v", workerID, err)
-					time.Sleep(2 * time.Second)
+					if ctx.Err() == nil {
+						log.Printf("receiver-%d SQS receive error: %v", receiverID, err)
+						time.Sleep(2 * time.Second)
+					}
 					continue
 				}
 				for _, m := range out.Messages {
-					var qm QueueMessage
-					if err := json.Unmarshal([]byte(*m.Body), &qm); err != nil {
-						log.Printf("malformed SQS message: %v", err)
-						continue
+					select {
+					case jobs <- m:
+					case <-ctx.Done():
+						return
 					}
-					// 1. Idempotency check in DynamoDB before delivering
-					itemOut, err := ddb.GetItem(ctx, &dynamodb.GetItemInput{
-						TableName: aws.String(tableName),
-						Key: map[string]types.AttributeValue{
-							"message_id": &types.AttributeValueMemberS{Value: qm.MessageID},
-						},
-					})
-					if err == nil && itemOut.Item != nil {
-						if st, ok := itemOut.Item["status"].(*types.AttributeValueMemberS); ok && st.Value == "DELIVERED" {
-							deliveredTotal.WithLabelValues("skipped_duplicate").Inc()
-							sqsClient.DeleteMessage(ctx, &sqs.DeleteMessageInput{
-								QueueUrl:      aws.String(queueURL),
-								ReceiptHandle: m.ReceiptHandle,
-							})
-							continue
-						}
-					}
-					// 2. Optional AI spam/priority scoring behind 200ms circuit breaker
-					spamScore, priority := classifyMessage(ctx, aiClient, aiURL, cb, qm)
-					// 3. Deliver downstream
-					dStart := time.Now()
-					var deliverErr error
-					if deliveryMode == "http" {
-						deliverErr = deliverHTTP(sinkClient, mockSinkURL, qm, spamScore, priority)
-					} else {
-						deliverErr = deliverSMTP(smtpAddr, qm, spamScore, priority)
-					}
-					deliveryDuration.Observe(time.Since(dStart).Seconds())
-					if deliverErr != nil {
-						log.Printf("worker-%d delivery failed for %s: %v", workerID, qm.MessageID, deliverErr)
-						updateState(qm.MessageID, "RETRYING", spamScore)
-						deliveredTotal.WithLabelValues("retrying").Inc()
-						rc, _ := strconv.Atoi(m.Attributes["ApproximateReceiveCount"])
-						backoff := int32(math.Min(30, math.Pow(2, float64(rc))))
-						sqsClient.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
-							QueueUrl:          aws.String(queueURL),
-							ReceiptHandle:     m.ReceiptHandle,
-							VisibilityTimeout: backoff,
-						})
-						continue
-					}
-					// 4. Success: update DynamoDB state & acknowledge SQS
-					updateState(qm.MessageID, "DELIVERED", spamScore)
-					deliveredTotal.WithLabelValues("delivered").Inc()
-					sqsClient.DeleteMessage(ctx, &sqs.DeleteMessageInput{
-						QueueUrl:      aws.String(queueURL),
-						ReceiptHandle: m.ReceiptHandle,
-					})
+				}
+			}
+		}(r)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			log.Printf("worker-%d started (mode=%s)", workerID, deliveryMode)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case m := <-jobs:
+					handle(workerID, m)
 				}
 			}
 		}(i)
