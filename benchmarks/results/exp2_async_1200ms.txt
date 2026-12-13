@@ -1,0 +1,47 @@
+
+Summary:
+  Total:	15.2760 secs
+  Slowest:	0.9987 secs
+  Fastest:	0.0242 secs
+  Average:	0.2054 secs
+  Requests/sec:	240.6383
+  
+  Total data:	451779 bytes
+  Size/request:	123 bytes
+
+Response time histogram:
+  0.024 [1]	|
+  0.122 [1887]	|■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+  0.219 [309]	|■■■■■■■
+  0.317 [439]	|■■■■■■■■■
+  0.414 [467]	|■■■■■■■■■■
+  0.511 [266]	|■■■■■■
+  0.609 [167]	|■■■■
+  0.706 [77]	|■■
+  0.804 [40]	|■
+  0.901 [16]	|
+  0.999 [4]	|
+
+
+Latency distribution:
+  10%% in 0.0283 secs
+  25%% in 0.0308 secs
+  50%% in 0.1021 secs
+  75%% in 0.3672 secs
+  90%% in 0.5001 secs
+  95%% in 0.5987 secs
+  99%% in 0.7901 secs
+
+Details (average, fastest, slowest):
+  DNS+dialup:	0.0005 secs, 0.0000 secs, 0.0501 secs
+  DNS-lookup:	0.0001 secs, 0.0000 secs, 0.0046 secs
+  req write:	0.0000 secs, 0.0000 secs, 0.0002 secs
+  resp wait:	0.2048 secs, 0.0241 secs, 0.9986 secs
+  resp read:	0.0000 secs, 0.0000 secs, 0.0003 secs
+
+Status code distribution:
+  [202]	3673 responses
+
+Error distribution:
+  [3]	Post "http://mail-router-alb-825182651.us-east-1.elb.amazonaws.com/v1/messages": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+

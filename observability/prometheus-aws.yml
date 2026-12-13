@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: "edge-ingestion"
+    static_configs:
+      - targets: ["mail-router-alb-2029842339.us-east-1.elb.amazonaws.com:80"]
+  - job_name: "delivery-worker"
+    static_configs:
+      - targets: ["mail-router-alb-2029842339.us-east-1.elb.amazonaws.com:9091"]
+  - job_name: "ai-classifier"
+    static_configs:
+      - targets: ["mail-router-alb-2029842339.us-east-1.elb.amazonaws.com:8000"]
