@@ -1,0 +1,20 @@
+# HELP worker_ai_fallback_total Number of times AI classification fell back to unscored
+# TYPE worker_ai_fallback_total counter
+worker_ai_fallback_total{reason="circuit_open"} 11
+worker_ai_fallback_total{reason="circuit_short_circuit"} 2772
+worker_ai_fallback_total{reason="timeout_or_error"} 291
+# HELP worker_ai_inference_duration_seconds AI classifier HTTP call duration in seconds
+# TYPE worker_ai_inference_duration_seconds histogram
+worker_ai_inference_duration_seconds_bucket{le="0.005"} 147
+worker_ai_inference_duration_seconds_bucket{le="0.01"} 380
+worker_ai_inference_duration_seconds_bucket{le="0.025"} 676
+worker_ai_inference_duration_seconds_bucket{le="0.05"} 992
+worker_ai_inference_duration_seconds_bucket{le="0.1"} 1273
+worker_ai_inference_duration_seconds_bucket{le="0.2"} 1491
+worker_ai_inference_duration_seconds_bucket{le="0.5"} 1783
+worker_ai_inference_duration_seconds_bucket{le="+Inf"} 1783
+worker_ai_inference_duration_seconds_sum 127.96254258599996
+worker_ai_inference_duration_seconds_count 1783
+# HELP worker_messages_processed_total Total messages processed by outcome (delivered, retrying, bounced, skipped_duplicate)
+# TYPE worker_messages_processed_total counter
+worker_messages_processed_total{outcome="delivered"} 4555

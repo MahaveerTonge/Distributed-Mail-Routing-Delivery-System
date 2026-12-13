@@ -1,0 +1,5 @@
+Accepted (manifest): 18,446  unique IDs: 18,446  duplicate IDs issued: 0
+Checking a random sample of 500
+  DELIVERED             500  (100.00%)
+
+LOST (accepted but not found): 0

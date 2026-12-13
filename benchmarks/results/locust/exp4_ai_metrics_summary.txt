@@ -1,0 +1,16 @@
+# HELP classifier_requests_total Emails classified
+# TYPE classifier_requests_total counter
+classifier_requests_total{label="ham",priority="high",tier="1"} 1042.0
+classifier_requests_total{label="spam",priority="low",tier="2"} 267.0
+classifier_requests_total{label="spam",priority="low",tier="1"} 295.0
+classifier_requests_total{label="ham",priority="normal",tier="1"} 195.0
+classifier_requests_total{label="ham",priority="normal",tier="2"} 2.0
+classifier_requests_total{label="ham",priority="high",tier="2"} 17.0
+classifier_requests_total{label="ham",priority="low",tier="2"} 2.0
+classifier_inference_seconds_count{tier="1"} 1532.0
+classifier_inference_seconds_sum{tier="1"} 5.19989099999999
+classifier_inference_seconds_count{tier="2"} 288.0
+classifier_inference_seconds_sum{tier="2"} 81.83400599999997
+# HELP classifier_unclear_total Emails in the unclear band (sent to Tier 2 when it exists)
+# TYPE classifier_unclear_total counter
+classifier_unclear_total 288.0
